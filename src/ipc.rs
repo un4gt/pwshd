@@ -15,14 +15,16 @@ use windows_sys::Win32::Security::{
     SetSecurityDescriptorDacl,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_OUTBOUND,
+    SECURITY_IDENTIFICATION,
 };
 use windows_sys::Win32::System::Pipes::*;
 
-use crate::security;
+use crate::{agents, security};
 
 #[derive(Serialize, Deserialize)]
 pub struct Invocation {
+    pub shim: bool,
     pub command: String,
     pub cwd: String,
     pub environment: Vec<(String, String)>,
@@ -33,10 +35,35 @@ pub struct Invocation {
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Execute(Invocation),
+    Start,
     Status,
     Stats,
     Stop,
-    Fallback,
+    Fallback(FallbackReason),
+}
+
+// No command text, paths or environment values in diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum FallbackReason {
+    Bypass,
+    Input,
+    Background,
+    Unsupported,
+    Environment,
+    QueueFull,
+}
+
+impl FallbackReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bypass => "已设置 PWSHD_BYPASS",
+            Self::Input => "需要标准输入或交互",
+            Self::Background => "命令包含后台任务或进程启动",
+            Self::Unsupported => "启动方式或参数不支持常驻执行",
+            Self::Environment => "无法读取或编码环境变量、参数或工作目录",
+            Self::QueueFull => "服务等待队列已满",
+        }
+    }
 }
 
 const MAX_REQUEST: usize = 4 * 1024 * 1024;
@@ -105,16 +132,31 @@ pub fn exchange(mut pipe: File, request: &[u8]) -> Result<Option<i32>> {
     }
 }
 
-pub fn name(real: &Path) -> Result<String> {
+pub fn installation() -> Result<u64> {
     let mut hash = DefaultHasher::new();
     same_file::Handle::from_path(env::current_exe()?)?.hash(&mut hash);
+    Ok(hash.finish())
+}
+
+pub fn key(real: &Path) -> Result<u64> {
+    let mut hash = DefaultHasher::new();
+    installation()?.hash(&mut hash);
     real.hash(&mut hash);
     security::scope()?.hash(&mut hash);
-    security::codex_thread(false).hash(&mut hash);
-    for key in ["CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED"] {
-        env::var_os(key).hash(&mut hash);
+    agents::hash_scope(&mut hash);
+    Ok(hash.finish())
+}
+
+pub fn name(key: u64) -> String {
+    format!(r"\\.\pipe\pwshd-v2-{key:016x}")
+}
+
+pub fn server_pid(pipe: &File) -> io::Result<u32> {
+    let mut pid = 0;
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
+        return Err(io::Error::last_os_error());
     }
-    Ok(format!(r"\\.\pipe\pwshd-v1-{:016x}", hash.finish()))
+    Ok(pid)
 }
 
 pub fn connect(name: &str) -> io::Result<File> {
@@ -130,10 +172,7 @@ pub fn connect(name: &str) -> io::Result<File> {
                 err
             }
         })?;
-    let mut pid = 0;
-    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let pid = server_pid(&pipe)?;
     security::verify_peer(pid, None)
         .map_err(|err| io::Error::new(err.kind(), format!("验证服务进程 {pid} 失败: {err}")))?;
     // No environment or command bytes are sent until both sides have agreed.
@@ -154,8 +193,15 @@ pub fn connect(name: &str) -> io::Result<File> {
 }
 
 pub fn listen(name: &str, first: bool) -> io::Result<File> {
+    create_pipe(name, first, PIPE_ACCESS_DUPLEX)
+}
+
+pub fn listen_metrics(name: &str, first: bool) -> io::Result<File> {
+    create_pipe(name, first, PIPE_ACCESS_OUTBOUND)
+}
+
+fn create_pipe(name: &str, first: bool, mut flags: u32) -> io::Result<File> {
     let name: Vec<_> = name.encode_utf16().chain([0]).collect();
-    let mut flags = PIPE_ACCESS_DUPLEX;
     if first {
         flags |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
@@ -194,7 +240,7 @@ pub fn listen(name: &str, first: bool) -> io::Result<File> {
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-pub fn accept(mut pipe: &File, launcher: &mut Option<usize>) -> io::Result<()> {
+pub fn wait_for_client(pipe: &File) -> io::Result<()> {
     let handle = pipe.as_raw_handle();
     if unsafe { ConnectNamedPipe(handle, null_mut()) } == 0 {
         let err = io::Error::last_os_error();
@@ -202,8 +248,13 @@ pub fn accept(mut pipe: &File, launcher: &mut Option<usize>) -> io::Result<()> {
             return Err(err);
         }
     }
+    Ok(())
+}
+
+pub fn accept(mut pipe: &File, launcher: &mut Option<usize>) -> io::Result<()> {
+    wait_for_client(pipe)?;
     let mut pid = 0;
-    if unsafe { GetNamedPipeClientProcessId(handle, &mut pid) } == 0 {
+    if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
         return Err(io::Error::last_os_error());
     }
     let result = security::verify_peer(pid, Some(launcher));

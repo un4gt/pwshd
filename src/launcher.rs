@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
-const CODEX_PATH: &str = "CODEX_POWERSHELL_PATH";
+use crate::agents::{self, CODEX_PATH};
 const REAL: &str = "PWSHD_REAL_PWSH";
 
 pub fn start_server(real: &Path) -> io::Result<()> {
@@ -170,16 +170,7 @@ pub fn launch(exe: &Path, real: &Path, args: &[OsString]) -> Result<i32> {
     let shim = prepare_shims(exe)?;
     let mut cmd = Command::new(&program);
     cmd.args(&args[1..]).env(REAL, real);
-    if program
-        .file_stem()
-        .is_some_and(|name| name.eq_ignore_ascii_case("codex"))
-    {
-        cmd.env(CODEX_PATH, shim);
-    } else {
-        let path = env::var_os("PATH").unwrap_or_default();
-        let dirs = std::iter::once(shims(exe)).chain(env::split_paths(&path));
-        cmd.env("PATH", env::join_paths(dirs)?);
-    }
+    agents::configure(&mut cmd, &shim)?;
     Ok(cmd.status()?.code().unwrap_or(1))
 }
 
@@ -206,7 +197,7 @@ pub fn configure(exe: &Path, real: &Path, action: &str) -> Result<i32> {
 pub fn doctor(exe: &Path, real: &Path) {
     let shim = shims(exe).join("pwsh.exe");
     println!("PowerShell  {}", real.display());
-    if let Ok(info) = crate::security::job_info() {
+    if let Ok(info) = agents::job_info() {
         println!("Windows Job {info}");
     }
     println!(
@@ -219,16 +210,17 @@ pub fn doctor(exe: &Path, real: &Path) {
         which::which("codex")
             .map_or_else(|_| "未找到".to_owned(), |path| path.display().to_string())
     );
-    println!(
-        "{CODEX_PATH} (当前进程)  {}",
-        env::var_os(CODEX_PATH)
-            .unwrap_or_default()
-            .to_string_lossy()
-    );
-    println!(
-        "{CODEX_PATH} (用户)  {}",
-        user_setting("Environment", CODEX_PATH)
-            .unwrap_or_default()
-            .to_string_lossy()
-    );
+    let current = env::var_os(CODEX_PATH).unwrap_or_default();
+    let user = user_setting("Environment", CODEX_PATH).unwrap_or_default();
+    println!("{CODEX_PATH} (当前进程)  {}", current.to_string_lossy());
+    println!("{CODEX_PATH} (用户)  {}", user.to_string_lossy());
+    if env::var_os("PWSHD_BYPASS").is_some() {
+        println!("代理已被 PWSHD_BYPASS 禁用，请移除此变量后重试。");
+    } else if is_same_file(&current, exe).unwrap_or(false) {
+        println!("当前进程的 Codex 路径指向本安装。");
+    } else if is_same_file(&user, exe).unwrap_or(false) {
+        println!("用户级配置已生效，当前进程尚未使用，请重新打开终端。");
+    } else {
+        println!("当前终端未配置本安装的代理，可使用 pwshd run codex 临时接入。");
+    }
 }

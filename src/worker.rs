@@ -78,6 +78,10 @@ impl Worker {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn execute(&mut self, request: &Invocation, client: &mut File) -> Result<i32> {
         let mut json = serde_json::to_vec(request)?;
         json.push(b'\n');

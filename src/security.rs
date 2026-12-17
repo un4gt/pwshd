@@ -141,7 +141,7 @@ pub fn pipe_acl() -> io::Result<[u32; 64]> {
     Ok(acl)
 }
 
-fn check_job(pid: u32) -> io::Result<()> {
+pub(crate) fn check_job(pid: u32) -> io::Result<()> {
     let mut list = [0usize; 4096];
     check(unsafe {
         QueryInformationJobObject(
@@ -164,7 +164,7 @@ fn check_job(pid: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn parent_pid(process: HANDLE) -> io::Result<usize> {
+pub(crate) fn parent_pid(process: HANDLE) -> io::Result<usize> {
     // PROCESS_BASIC_INFORMATION ends with UniqueProcessId, InheritedFromUniqueProcessId.
     let mut info = [0usize; 6];
     let status = unsafe {
@@ -182,12 +182,46 @@ fn parent_pid(process: HANDLE) -> io::Result<usize> {
     Ok(info[5])
 }
 
-pub fn verify_peer(pid: u32, server_parent: Option<&mut Option<usize>>) -> io::Result<()> {
+fn open_peer(pid: u32) -> io::Result<OwnedHandle> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         return Err(io::Error::last_os_error());
     }
     let peer = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut path = vec![0u16; 32768];
+    let mut len = path.len() as u32;
+    check(unsafe {
+        QueryFullProcessImageNameW(peer.as_raw_handle(), 0, path.as_mut_ptr(), &mut len)
+    })?;
+    if !same_file::is_same_file(
+        env::current_exe()?,
+        OsString::from_wide(&path[..len as usize]),
+    )? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "代理与服务不是同一可执行文件",
+        ));
+    }
+    Ok(peer)
+}
+
+// Metrics can be read across jobs in this logon session. This check alone
+// is never sufficient to open the command channel, including for Stop.
+pub fn verify_publisher(pid: u32) -> io::Result<()> {
+    let peer = open_peer(pid)?;
+    let remote = process_scope(
+        peer.as_raw_handle(),
+        token(peer.as_raw_handle())?.as_raw_handle(),
+    )?;
+    let local = scope()?;
+    if (local.logon, local.session) != (remote.logon, remote.session) {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+pub fn verify_peer(pid: u32, server_parent: Option<&mut Option<usize>>) -> io::Result<()> {
+    let peer = open_peer(pid)?;
     let local_token = token(unsafe { GetCurrentProcess() })?;
     let peer_token = token(peer.as_raw_handle())?;
     let local = scope()?;
@@ -212,47 +246,8 @@ pub fn verify_peer(pid: u32, server_parent: Option<&mut Option<usize>>) -> io::R
             "访问令牌的用户、组、限制或权限不同",
         ));
     }
-    let mut path = vec![0u16; 32768];
-    let mut len = path.len() as u32;
-    check(unsafe {
-        QueryFullProcessImageNameW(peer.as_raw_handle(), 0, path.as_mut_ptr(), &mut len)
-    })?;
-    if !same_file::is_same_file(
-        env::current_exe()?,
-        OsString::from_wide(&path[..len as usize]),
-    )? {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "代理与服务不是同一可执行文件",
-        ));
-    }
     if local.in_job {
-        let established = server_parent
-            .as_ref()
-            .is_some_and(|parent| parent.is_some());
-        if codex_thread(established).is_none() {
-            check_job(pid).map_err(|err| {
-                io::Error::new(
-                    err.kind(),
-                    format!("{err}, {}", job_info().unwrap_or_default()),
-                )
-            })?;
-        } else if let Some(launcher) = server_parent {
-            // Only the original job may establish which parent launches the
-            // proxies. Further calls must come directly from that same process.
-            let parent = parent_pid(peer.as_raw_handle())?;
-            if let Some(expected) = *launcher {
-                if parent != expected && check_job(pid).is_err() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("Codex 父进程不匹配 ({expected}, {parent})"),
-                    ));
-                }
-            } else {
-                check_job(pid)?;
-                *launcher = Some(parent);
-            }
-        }
+        crate::agents::check_job(pid, peer.as_raw_handle(), server_parent)?;
     }
     Ok(())
 }
@@ -273,48 +268,28 @@ unsafe fn query_job<T: Default>(class: JOBOBJECTINFOCLASS) -> io::Result<T> {
     Ok(info)
 }
 
-// Codex on Windows creates a new lifetime job for every exec_command.
-// Only group these jobs if the token is restricted and there are no other
-// limits. Both ends compute the scope independently, before any command data.
-pub fn codex_thread(established: bool) -> Option<OsString> {
-    let id = env::var_os("CODEX_THREAD_ID").filter(|id| !id.is_empty())?;
-    let current = token(unsafe { GetCurrentProcess() }).ok()?;
-    if unsafe { IsTokenRestricted(current.as_raw_handle()) } == 0 {
-        return None;
-    }
-    let limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
-        unsafe { query_job(JobObjectExtendedLimitInformation).ok()? };
-    // Codex clears KILL_ON_JOB_CLOSE after a successful command. Accept that
-    // transition only on a server that authenticated its original caller.
-    let flags = limits.BasicLimitInformation.LimitFlags;
-    if flags != JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK
-        && !(established && flags == JOB_OBJECT_LIMIT_BREAKAWAY_OK)
-    {
-        return None;
-    }
-    let ui: JOBOBJECT_BASIC_UI_RESTRICTIONS =
-        unsafe { query_job(JobObjectBasicUIRestrictions).ok()? };
-    let cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION =
-        unsafe { query_job(JobObjectCpuRateControlInformation).ok()? };
-    let net: JOBOBJECT_NET_RATE_CONTROL_INFORMATION =
-        unsafe { query_job(JobObjectNetRateControlInformation).ok()? };
-    if ui.UIRestrictionsClass != 0 || cpu.ControlFlags != 0 || net.ControlFlags != 0 {
-        return None;
-    }
-    Some(id)
+pub fn is_restricted() -> io::Result<bool> {
+    let current = token(unsafe { GetCurrentProcess() })?;
+    Ok(unsafe { IsTokenRestricted(current.as_raw_handle()) } != 0)
 }
 
-pub fn job_info() -> io::Result<String> {
-    if !scope()?.in_job {
-        return Ok("无".into());
-    }
+pub fn job_flags() -> io::Result<u32> {
     let limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
         unsafe { query_job(JobObjectExtendedLimitInformation)? };
-    Ok(format!(
-        "LimitFlags={:#x}, Codex 会话隔离={}",
-        limits.BasicLimitInformation.LimitFlags,
-        codex_thread(false).is_some()
-    ))
+    Ok(limits.BasicLimitInformation.LimitFlags)
+}
+
+pub fn additional_job_limits() -> io::Result<bool> {
+    let ui: JOBOBJECT_BASIC_UI_RESTRICTIONS = unsafe { query_job(JobObjectBasicUIRestrictions)? };
+    let cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION =
+        unsafe { query_job(JobObjectCpuRateControlInformation)? };
+    let net: JOBOBJECT_NET_RATE_CONTROL_INFORMATION =
+        unsafe { query_job(JobObjectNetRateControlInformation)? };
+    Ok(ui.UIRestrictionsClass != 0 || cpu.ControlFlags != 0 || net.ControlFlags != 0)
+}
+
+pub fn in_job() -> io::Result<bool> {
+    Ok(scope()?.in_job)
 }
 
 pub fn worker_job(child: &std::process::Child) -> io::Result<OwnedHandle> {
