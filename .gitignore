@@ -1,0 +1,9 @@
+# Cargo 构建目录或指向缓存的符号链接
+/target
+
+# 在仓库根目录运行独立版本时生成的文件
+/pwshd.exe
+/shims/
+
+# 本地对话记录
+conversation.md
