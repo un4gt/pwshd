@@ -29,6 +29,11 @@ pub trait Agent: Sync {
     fn context(&self) -> Context;
     fn conversation_var(&self) -> &'static str;
 
+    // For clients that accept only an executable path and supply their own arguments.
+    fn entry_name(&self) -> Option<&'static str> {
+        None
+    }
+
     fn restricted_context(&self) -> Context {
         Context::Restricted
     }

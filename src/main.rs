@@ -1,5 +1,6 @@
 mod agents;
 mod daemon;
+mod entry;
 mod ipc;
 mod launcher;
 mod registry;
@@ -32,6 +33,7 @@ pwshd - 常驻 PowerShell 7
   pwshd run <程序> [参数...]
   pwshd run agy [参数...]    为 Antigravity CLI 启动独立的 Worker 池
   pwshd install codex | uninstall codex
+  pwshd install agy [agy.exe 路径] | uninstall agy
   pwshd start | restart | stop [--all] | doctor
   pwshd status [--all | --current | --pid <PID>]
   pwshd stats  [--all | --current | --pid <PID>]";
@@ -47,6 +49,11 @@ fn main() {
 fn run() -> Result<i32> {
     let exe = env::current_exe()?;
     let args: Vec<_> = env::args_os().skip(1).collect();
+    // ACP clients also probe --version and --help. Forward every argument
+    // before interpreting any pwshd flags, and keep stdout for the agent.
+    if let Some(agent) = entry::identify(&exe) {
+        return entry::run(&exe, agent, &args);
+    }
     let action = args.first().and_then(|s| s.to_str()).unwrap_or("");
     if action == "--pwshd-serve" && args.len() == 1 {
         daemon::serve(launcher::real_shell(&exe)?)?;
@@ -97,12 +104,26 @@ fn run() -> Result<i32> {
     if action == "stop" && matches!(&args[1..], [flag] if flag == "--all") {
         return stop_all();
     }
+    if matches!(action, "install" | "uninstall") {
+        if args.len() == 2 && args[1] == "codex" {
+            return launcher::configure_codex(&exe, action);
+        }
+        let agent = args
+            .get(1)
+            .and_then(|name| agents::find(name))
+            .context(HELP)?;
+        let name = agent.entry_name().context(HELP)?;
+        let path = launcher::shims(&exe).join(name);
+        match (action, &args[2..]) {
+            ("install", [] | [_]) => entry::install(&exe, agent, &path, args.get(2))?,
+            ("uninstall", []) => entry::uninstall(&path)?,
+            _ => bail!("参数无效\n{HELP}"),
+        }
+        return Ok(0);
+    }
     let real = launcher::real_shell(&exe)?;
     match action {
         "run" => launcher::launch(&exe, &real, &args[1..]),
-        "install" | "uninstall" if args.len() == 2 && args[1] == "codex" => {
-            launcher::configure(&exe, &real, action)
-        }
         "doctor" if args.len() == 1 => {
             launcher::doctor(&exe, &real);
             let rows = registry::discover(None)?;

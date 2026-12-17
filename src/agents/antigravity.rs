@@ -12,6 +12,10 @@ impl Agent for Antigravity {
         "agy"
     }
 
+    fn entry_name(&self) -> Option<&'static str> {
+        Some("pwshd-agy.exe")
+    }
+
     fn context(&self) -> Context {
         Context::Antigravity
     }

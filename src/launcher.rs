@@ -85,7 +85,7 @@ fn user_setting(key: &str, value: &str) -> Option<OsString> {
     Some(OsString::from_wide(&buffer[..size as usize / 2 - 1]))
 }
 
-fn is_proxy(exe: &Path, path: &Path) -> io::Result<bool> {
+pub fn is_proxy(exe: &Path, path: &Path) -> io::Result<bool> {
     let marker = path.with_file_name(".pwshd-owner");
     Ok(is_same_file(exe, path)? || (marker.is_file() && is_same_file(path, marker)?))
 }
@@ -144,31 +144,45 @@ pub fn real_shell(exe: &Path) -> Result<PathBuf> {
     bail!("找不到 PowerShell 7，请设置 {REAL} 指向真实的 pwsh.exe")
 }
 
-fn shims(exe: &Path) -> PathBuf {
+pub fn shims(exe: &Path) -> PathBuf {
     exe.parent().unwrap().join("shims")
 }
 
-fn prepare_shims(exe: &Path) -> Result<PathBuf> {
+pub fn owned_link(path: &Path) -> bool {
+    let owner = path.with_file_name(".pwshd-owner");
+    !owner.is_symlink() && !path.is_symlink() && is_same_file(owner, path).unwrap_or(false)
+}
+
+pub fn prepare_shims(exe: &Path) -> Result<PathBuf> {
     let dir = shims(exe);
     fs::create_dir_all(&dir)?;
     // An extra hard link identifies the previous build even after Cargo has
     // replaced pwshd.exe. Never replace an unrelated program in this directory.
     let owner = dir.join(".pwshd-owner");
+    ensure!(!owner.is_symlink(), ".pwshd-owner 是符号链接，未覆盖");
+    let shells = ["pwsh.exe", "powershell.exe"];
+    let installed: Vec<_> = agents::AGENTS
+        .iter()
+        .filter_map(|agent| agent.entry_name())
+        .filter(|name| owned_link(&dir.join(name)))
+        .collect();
+    // Include installed entries so an interrupted update can resume even
+    // after both PowerShell links have already moved to the new build.
     if owner.exists() {
         ensure!(
-            ["pwsh.exe", "powershell.exe"]
-                .iter()
-                .any(|name| is_same_file(&owner, dir.join(name)).unwrap_or(false))
-                || is_same_file(&owner, exe)?,
+            is_same_file(&owner, exe)?
+                || shells.iter().any(|name| owned_link(&dir.join(name)))
+                || !installed.is_empty(),
             "代理目录中的 .pwshd-owner 无法识别，未覆盖"
         );
     }
-    for name in ["pwsh.exe", "powershell.exe", ".pwshd-owner"] {
+    for name in shells.into_iter().chain(installed).chain([".pwshd-owner"]) {
         let path = dir.join(name);
+        ensure!(!path.is_symlink(), "{} 是符号链接，未覆盖", path.display());
         if let Err(err) = fs::hard_link(exe, &path)
             && !is_same_file(exe, &path).unwrap_or(false)
         {
-            if !is_same_file(&owner, &path).unwrap_or(false) {
+            if !owned_link(&path) {
                 return Err(err)
                     .with_context(|| format!("无法创建硬链接，未覆盖 {}", path.display()));
             }
@@ -187,28 +201,39 @@ pub fn launch(exe: &Path, real: &Path, args: &[OsString]) -> Result<i32> {
     let program = args.first().context("用法: pwshd run <程序> [参数...]")?;
     let program = which::which(program).context("找不到目标程序")?;
     let shim = prepare_shims(exe)?;
-    let mut cmd = Command::new(&program);
-    cmd.args(&args[1..])
-        .env(REAL, real)
-        .env_remove(agents::LAUNCHER);
-    if let Some(agent) = program.file_stem().and_then(agents::find) {
-        agent.configure(&mut cmd, &shim)?;
+    let agent = program.file_stem().and_then(agents::find);
+    launch_program(&program, real, &shim, agent, &args[1..])
+}
+
+pub fn launch_program(
+    program: &Path,
+    real: &Path,
+    shim: &Path,
+    agent: Option<&dyn agents::Agent>,
+    args: &[OsString],
+) -> Result<i32> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).env(REAL, real).env_remove(agents::LAUNCHER);
+    if let Some(agent) = agent {
+        agent.configure(&mut cmd, shim)?;
         if agent.pool() == Pool::Launcher {
             return daemon::run_hosted(cmd, real, agent);
         }
     } else {
-        agents::prepend_shims(&mut cmd, &shim)?;
+        agents::prepend_shims(&mut cmd, shim)?;
     }
     Ok(cmd.status()?.code().unwrap_or(1))
 }
 
-pub fn configure(exe: &Path, real: &Path, action: &str) -> Result<i32> {
-    let shim = if action == "install" {
-        prepare_shims(exe)?
-    } else {
-        shims(exe).join("pwsh.exe")
-    };
-    let status = Command::new(real)
+pub fn configure_codex(exe: &Path, action: &str) -> Result<i32> {
+    let real = real_shell(exe)?;
+    let mut cmd = Command::new(&real);
+    // Uninstall only restores the Codex registry values. Other agents may
+    // still have active clients using the shared PowerShell links.
+    if action == "install" {
+        cmd.env("PWSHD_SHIM", prepare_shims(exe)?).env(REAL, real);
+    }
+    let status = cmd
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -216,8 +241,6 @@ pub fn configure(exe: &Path, real: &Path, action: &str) -> Result<i32> {
             include_str!("install.ps1"),
         ])
         .env("PWSHD_ACTION", action)
-        .env(REAL, real)
-        .env("PWSHD_SHIM", shim)
         .status()?;
     Ok(status.code().unwrap_or(1))
 }
@@ -242,6 +265,9 @@ pub fn doctor(exe: &Path, real: &Path) {
             program,
             agent.command()
         );
+        if let Some(name) = agent.entry_name() {
+            crate::entry::doctor(exe, &shims(exe).join(name));
+        }
     }
     let current = env::var_os(CODEX_PATH).unwrap_or_default();
     let user = user_setting("Environment", CODEX_PATH).unwrap_or_default();
