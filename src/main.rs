@@ -30,6 +30,7 @@ const HELP: &str = "\
 pwshd - 常驻 PowerShell 7
   pwshd [-NoProfile] -Command <命令>
   pwshd run <程序> [参数...]
+  pwshd run agy [参数...]    为 Antigravity CLI 启动独立的 Worker 池
   pwshd install codex | uninstall codex
   pwshd start | restart | stop [--all] | doctor
   pwshd status [--all | --current | --pid <PID>]
@@ -66,7 +67,11 @@ fn run() -> Result<i32> {
         return Ok(0);
     }
     if shim || action.starts_with('-') {
-        return proxy(&launcher::real_shell(&exe)?, &args, shim);
+        if shim && env::var_os(agents::LAUNCHER).is_some() && security::in_app_container()? {
+            return launcher::forward_native(&exe, &args);
+        }
+        let real = launcher::real_shell(&exe).context("定位真实 PowerShell 失败")?;
+        return proxy(&real, &args, shim);
     }
     if matches!(action, "status" | "stats") {
         let pid = match &args[1..] {
@@ -107,7 +112,7 @@ fn run() -> Result<i32> {
             }
             if rows.iter().all(|row| row.shim_calls == 0) {
                 println!(
-                    "可见实例中尚未记录代理执行。请在 Codex 中串行运行两次 Get-Variable PID -ValueOnly。"
+                    "可见实例中尚未记录代理执行。请在 Codex 或 Antigravity CLI 中串行运行两次 Get-Variable PID -ValueOnly。"
                 );
             }
             print!("{}", report::render(&rows, true));
@@ -187,12 +192,23 @@ fn invocation(args: &[OsString], shim: bool) -> Result<Invocation, FallbackReaso
 }
 
 fn proxy(real: &Path, args: &[OsString], shim: bool) -> Result<i32> {
+    let connect = |start: bool| -> Result<File> {
+        if shim && let Some(pid) = agents::launcher_pid()? {
+            return open(&ipc::name(ipc::launcher_key(pid)?), Target::Launcher(pid));
+        }
+        let name = ipc::name(ipc::key(real)?);
+        if start {
+            open(&name, Target::Start(real))
+        } else {
+            Ok(ipc::connect(&name, None)?)
+        }
+    };
     let fallback = match invocation(args, shim) {
         Ok(call) => {
             let session = call.session.is_some();
             let prepare = || -> Result<_> {
                 let data = ipc::encode(&Request::Execute(call))?;
-                let pipe = open(&ipc::name(ipc::key(real)?), Some(real))?;
+                let pipe = connect(true)?;
                 Ok((pipe, data))
             };
             match prepare() {
@@ -209,9 +225,7 @@ fn proxy(real: &Path, args: &[OsString], shim: bool) -> Result<i32> {
             }
         }
         Err(reason) => {
-            if let Ok(key) = ipc::key(real)
-                && let Ok(pipe) = ipc::connect(&ipc::name(key))
-            {
+            if let Ok(pipe) = connect(false) {
                 let _ = ipc::exchange(pipe, &ipc::encode(&Request::Fallback(reason))?);
             }
             reason.label().to_owned()
@@ -220,19 +234,32 @@ fn proxy(real: &Path, args: &[OsString], shim: bool) -> Result<i32> {
     if env::var_os("PWSHD_DEBUG").is_some() {
         eprintln!("pwshd: 已回退到原生 PowerShell，{fallback}");
     }
-    let status = Command::new(real).args(args).status()?;
+    let status = Command::new(real)
+        .args(args)
+        .status()
+        .context("启动原生 PowerShell 失败")?;
     Ok(status.code().unwrap_or(1))
 }
 
-fn open(name: &str, start: Option<&Path>) -> Result<File> {
+enum Target<'a> {
+    Existing,
+    Start(&'a Path),
+    Launcher(u32),
+}
+
+fn open(name: &str, target: Target<'_>) -> Result<File> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut launched = false;
+    let launcher_pid = match target {
+        Target::Launcher(pid) => Some(pid),
+        _ => None,
+    };
     loop {
-        match ipc::connect(name) {
+        match ipc::connect(name, launcher_pid) {
             Ok(pipe) => return Ok(pipe),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 if !launched {
-                    let Some(real) = start else {
+                    let Target::Start(real) = target else {
                         return Err(err.into());
                     };
                     launcher::start_server(real)?;
@@ -252,8 +279,12 @@ fn manage(real: &Path, action: &str) -> Result<i32> {
         return Ok(1);
     }
     let name = ipc::name(ipc::key(real)?);
-    let start = matches!(action, "start" | "restart");
-    let pipe = match open(&name, start.then_some(real)) {
+    let target = if matches!(action, "start" | "restart") {
+        Target::Start(real)
+    } else {
+        Target::Existing
+    };
+    let pipe = match open(&name, target) {
         Ok(pipe) => pipe,
         Err(err)
             if err
@@ -288,9 +319,18 @@ fn stop_all() -> Result<i32> {
     }
     let mut failures = 0;
     for row in rows {
+        if row.context.hosted() {
+            eprintln!(
+                "PID {} 随 {} CLI 退出，已保留",
+                row.pid,
+                row.context.label()
+            );
+            failures += 1;
+            continue;
+        }
         // Discovery grants no control rights. Authenticate each connection.
-        let result =
-            open(&ipc::name(row.key), None).and_then(|pipe| stop_server(pipe, Some(row.pid)));
+        let result = open(&ipc::name(row.key), Target::Existing)
+            .and_then(|pipe| stop_server(pipe, Some(row.pid)));
         match result {
             Ok(0) => println!("PID {} 已停止", row.pid),
             Ok(_) => {

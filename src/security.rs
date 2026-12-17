@@ -47,10 +47,28 @@ pub struct Scope {
     in_job: bool,
 }
 
+fn app_container(token: HANDLE) -> io::Result<bool> {
+    let mut container = 0_u32;
+    let mut size = 0;
+    check(unsafe {
+        GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            (&raw mut container).cast(),
+            4,
+            &mut size,
+        )
+    })?;
+    Ok(container != 0)
+}
+
+pub fn in_app_container() -> io::Result<bool> {
+    app_container(token(unsafe { GetCurrentProcess() })?.as_raw_handle())
+}
+
 fn process_scope(process: HANDLE, token: HANDLE) -> io::Result<Scope> {
     let mut stats = TOKEN_STATISTICS::default();
     let mut session = 0_u32;
-    let mut container = 0_u32;
     // TOKEN_MANDATORY_LABEL followed by its variable-sized SID.
     let mut label = [0usize; 32];
     let mut size = 0;
@@ -70,14 +88,7 @@ fn process_scope(process: HANDLE, token: HANDLE) -> io::Result<Scope> {
             4,
             &mut size,
         ))?;
-        check(GetTokenInformation(
-            token,
-            TokenIsAppContainer,
-            (&raw mut container).cast(),
-            4,
-            &mut size,
-        ))?;
-        if container != 0 {
+        if app_container(token)? {
             return Err(denied());
         }
         check(GetTokenInformation(
@@ -182,12 +193,22 @@ pub(crate) fn parent_pid(process: HANDLE) -> io::Result<usize> {
     Ok(info[5])
 }
 
-fn open_peer(pid: u32) -> io::Result<OwnedHandle> {
+fn open_process(pid: u32) -> io::Result<OwnedHandle> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let peer = unsafe { OwnedHandle::from_raw_handle(handle) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+pub fn grandparent_pid() -> io::Result<usize> {
+    let pid = parent_pid(unsafe { GetCurrentProcess() })?;
+    let parent = open_process(pid as u32)?;
+    parent_pid(parent.as_raw_handle())
+}
+
+fn open_peer(pid: u32) -> io::Result<OwnedHandle> {
+    let peer = open_process(pid)?;
     let mut path = vec![0u16; 32768];
     let mut len = path.len() as u32;
     check(unsafe {
@@ -220,7 +241,14 @@ pub fn verify_publisher(pid: u32) -> io::Result<()> {
     Ok(())
 }
 
-pub fn verify_peer(pid: u32, server_parent: Option<&mut Option<usize>>) -> io::Result<()> {
+pub enum Peer<'a> {
+    Server,
+    Client(&'a mut Option<usize>),
+    Launcher(u32),
+    HostedShim { agent_pid: u32 },
+}
+
+pub fn verify_peer(pid: u32, role: Peer<'_>) -> io::Result<()> {
     let peer = open_peer(pid)?;
     let local_token = token(unsafe { GetCurrentProcess() })?;
     let peer_token = token(peer.as_raw_handle())?;
@@ -234,10 +262,13 @@ pub fn verify_peer(pid: u32, server_parent: Option<&mut Option<usize>>) -> io::R
             &mut equal,
         )
     };
-    if local != remote {
+    if local.logon != remote.logon
+        || local.session != remote.session
+        || local.integrity != remote.integrity
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "登录会话、完整性级别或 Job 状态不同",
+            "登录会话或完整性级别不同",
         ));
     }
     if status < 0 || equal == 0 {
@@ -245,6 +276,33 @@ pub fn verify_peer(pid: u32, server_parent: Option<&mut Option<usize>>) -> io::R
             io::ErrorKind::PermissionDenied,
             "访问令牌的用户、组、限制或权限不同",
         ));
+    }
+    // The launcher owns the CLI child handle for the whole session. Only its
+    // direct proxies can use this channel, never a sibling process or a worker.
+    let server_parent = match role {
+        Peer::HostedShim { agent_pid } => {
+            if !remote.in_job
+                || is_restricted()?
+                || parent_pid(peer.as_raw_handle())? != agent_pid as usize
+            {
+                return Err(denied());
+            }
+            if local.in_job {
+                check_job(pid)?;
+            }
+            return Ok(());
+        }
+        Peer::Launcher(expected) => {
+            if pid != expected || grandparent_pid()? != pid as usize {
+                return Err(denied());
+            }
+            return Ok(());
+        }
+        Peer::Server => None,
+        Peer::Client(parent) => Some(parent),
+    };
+    if local.in_job != remote.in_job {
+        return Err(denied());
     }
     if local.in_job {
         crate::agents::check_job(pid, peer.as_raw_handle(), server_parent)?;

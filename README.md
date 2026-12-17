@@ -1,12 +1,12 @@
 # pwshd
 
-**让 Windows 上的 Codex 和其他命令行工具复用 PowerShell 7 进程。**
+**让 Windows 上的 Codex、Antigravity CLI 和其他命令行工具复用 PowerShell 7 进程。**
 
 一次 `git status` 可能很快，但每次都为它启动 `pwsh.exe`、加载 .NET 和初始化 PowerShell，等待时间就会累积。pwshd 用 Rust 实现一个轻量代理，把适合复用的命令交给常驻的 PowerShell 进程执行。每条命令仍会实际运行，结果不会被缓存。
 
 适合频繁执行短命令的场景。第一次调用需要启动服务和 PowerShell，后续调用才能节省这部分时间。接入 Codex 无需修改客户端、提示词或全局 PATH。
 
-[快速开始](#快速开始) · [工作原理](#工作原理) · [接入 Codex](#接入-codex) · [多实例管理](#多实例管理) · [会话与配置](#会话与配置) · [诊断与回退](#诊断与回退)
+[快速开始](#快速开始) · [工作原理](#工作原理) · [接入 Codex](#接入-codex) · [接入 Antigravity CLI](#接入-antigravity-cli) · [多实例管理](#多实例管理) · [会话与配置](#会话与配置) · [诊断与回退](#诊断与回退)
 
 ## 快速开始
 
@@ -37,7 +37,7 @@ $pwshd = (Resolve-Path .\target\release\pwshd.exe).Path
 
 在刚启动、没有其他任务的服务上，两行 PID 应该相同，`stats` 应包含 `Commands 2` 和 `Reuse 1`。这里用单引号把 `$PID` 原样交给 Worker 求值。换成双引号会提前得到当前终端的 PID，无法判断是否复用成功。
 
-想直接试用 Codex，可以接着运行 `& $pwshd run codex`。退出 Codex 后，临时配置随进程一同失效。
+接着运行 `& $pwshd run codex` 或 `& $pwshd run agy` 即可临时接入对应客户端。退出客户端后，临时配置随进程一同失效。
 
 ## 工作原理
 
@@ -132,9 +132,37 @@ $pwshd = Join-Path $dir 'pwshd.exe'
 
 如果安装前没有设置该变量，卸载会删除它。如果安装后手动改过该变量，卸载会停止并保留备份，避免覆盖你的修改。重新打开终端后生效。程序和硬链接仍可用于临时启动。
 
-### 其他命令行工具
+## 接入 Antigravity CLI
 
-对于通过 PATH 查找 PowerShell 的程序，可以尝试 `& $pwshd run agy`。启动器把代理目录放在目标进程的 PATH 开头。使用固定绝对路径的程序会绕过代理。两个代理文件名都使用 PowerShell 7，依赖 Windows PowerShell 5.1 的程序请直接使用原来的启动方式。
+安装 [Antigravity CLI](https://antigravity.google/docs/cli/reference/) 并确认 `agy --version` 可用后，选择以下任一启动方式。已在 Windows 上用 `agy 1.5.30` 验证普通模式。
+
+```powershell
+& $pwshd run agy
+& $pwshd run agy --continue
+```
+
+启动器只调整本次 `agy` 及其子进程的 PATH，后续参数原样交给 CLI。无需修改注册表、全局 PATH 或 Antigravity 的 `settings.json`。直接运行 `agy` 仍使用原来的启动方式。
+
+**验证复用**时，请在同一个普通会话中让 CLI 分两次串行执行 `Get-Variable -Name PID -ValueOnly`。保持 CLI 打开，另开一个终端，用同一份 `pwshd.exe` 运行 `pwshd stats`。如果是新启动的实例，且只执行了这两条命令，`Antigravity` 行应显示 `Commands 2`、`Reuse 1`、`Shim 2`。
+
+```mermaid
+flowchart LR
+    L["pwshd run agy"] -->|启动并等待| A[agy.exe]
+    A -->|每条命令一个 Windows Job| P[pwsh.exe 代理]
+    P -->|双向校验后发送请求| L
+    L -->|按会话分配| W[PowerShell 7 Worker]
+    L -.->|只读统计| S[pwshd stats]
+```
+
+Antigravity CLI 会在单条命令结束时回收该命令的 Windows Job。为此，启动器在自己的进程中管理 Worker 池。它只接受由这次启动的 CLI 直接创建且通过身份校验的代理。不同会话的 Worker 分开使用，首条支持的命令到达时才创建 Worker。
+
+- 空闲回收仍按 60 秒和 5 分钟执行。空闲 15 分钟会释放剩余 Worker 和命名会话，启动器及其统计保留到 CLI 退出。
+- `pwshd stop --all` 会保留运行中的 CLI 并报告未停止。退出 CLI 后，其 Worker 和统计一同释放。短暂的 `agy -p` 调用之间不会共享进程池。
+- **沙箱模式暂不支持复用。** Windows AppContainer 中的命令在原沙箱内调用原生 PowerShell，不计入 `Shim` 和 `Reuse`。是否使用沙箱由 CLI 决定，参见[官方沙箱说明](https://antigravity.google/docs/sandbox/?tab=cli)。
+
+## 其他命令行工具
+
+对于通过 PATH 查找 PowerShell 的程序，可以尝试 `pwshd run <程序>`。启动器把代理目录放在目标进程的 PATH 开头。使用固定绝对路径的程序会绕过代理。两个代理文件名都使用 PowerShell 7，依赖 Windows PowerShell 5.1 的程序请直接使用原来的启动方式。
 
 ## 多实例管理
 
@@ -164,9 +192,9 @@ flowchart LR
 | `pwshd stop` | 只停止当前环境的空闲服务 |
 | `pwshd stop --all` | 逐个尝试停止可见服务。忙碌、排队或无权控制的实例会保留，部分失败时退出码为 1 |
 | `pwshd restart` | 停止再启动当前环境的服务，清空该实例的命名会话和统计 |
-| `pwshd doctor` | 检查 PowerShell、Windows Job、代理硬链接、Codex 配置与可见实例 |
+| `pwshd doctor` | 检查 PowerShell、Windows Job、代理硬链接、已支持的 CLI 路径、Codex 配置与可见实例 |
 
-`status` 同样支持 `--current` 和 `--pid`。表中的 `Context` 是服务启动时的环境，可能为 `Terminal`、`Codex`、`Restricted` 或 `Codex Sandbox`。上下文名称相同的实例也可能属于不同会话。
+`status` 同样支持 `--current` 和 `--pid`。表中的 `Context` 是服务启动时的环境，可能为 `Terminal`、`Codex`、`Restricted`、`Codex Sandbox` 或 `Antigravity`。上下文名称相同的实例也可能属于不同会话。
 
 ### 如何读懂统计
 
@@ -217,6 +245,8 @@ try {
 **复用后为什么仍有延迟？** 默认模式下，每个新的 Runspace 都会加载 Profile，除非使用 `-NoProfile` 或设置 `PWSHD_NO_PROFILE`。实际节省的时间取决于本机的冷启动开销和命令内容，无法单凭 `Mean` 推算。
 
 ## 开发与测试
+
+接入新 CLI 时，在 [src/agents/](src/agents/) 中实现 [`Agent` trait](src/agents.rs)，在同一模块的 `AGENTS` 列表注册，并补充 `Context` 标签。默认通过 PATH 接入独立服务。[Codex](src/agents/codex.rs) 展示了如何指定代理路径和按线程划分服务，[Antigravity](src/agents/antigravity.rs) 展示了如何选择启动器托管的进程池及校验每条命令的 Job。文件身份、令牌和父子进程关系由公共安全代码校验。
 
 ```powershell
 cargo fmt --check

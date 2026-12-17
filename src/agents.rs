@@ -1,53 +1,125 @@
+mod antigravity;
+mod codex;
+
 use std::env;
-use std::ffi::OsString;
-use std::hash::{Hash, Hasher};
+use std::ffi::{OsStr, OsString};
+use std::hash::DefaultHasher;
 use std::io;
 use std::path::Path;
 use std::process::Command;
 
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::System::JobObjects::{
-    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
 
 use crate::security;
+pub use codex::CODEX_PATH;
 
-pub const CODEX_PATH: &str = "CODEX_POWERSHELL_PATH";
+pub const LAUNCHER: &str = "PWSHD_AGENT_LAUNCHER";
+pub const AGENTS: &[&dyn Agent] = &[&codex::Codex, &antigravity::Antigravity];
 
-pub fn configure(cmd: &mut Command, shim: &Path) -> anyhow::Result<()> {
-    let program = Path::new(cmd.get_program());
-    if program
-        .file_stem()
-        .is_some_and(|name| name.eq_ignore_ascii_case("codex"))
-    {
-        cmd.env(CODEX_PATH, shim);
-    } else {
-        let path = env::var_os("PATH").unwrap_or_default();
-        let dirs =
-            std::iter::once(shim.parent().unwrap().to_path_buf()).chain(env::split_paths(&path));
-        cmd.env("PATH", env::join_paths(dirs)?);
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pool {
+    Daemon,
+    Launcher,
+}
+
+pub trait Agent: Sync {
+    fn command(&self) -> &'static str;
+    fn context(&self) -> Context;
+    fn conversation_var(&self) -> &'static str;
+
+    fn restricted_context(&self) -> Context {
+        Context::Restricted
     }
+
+    fn configure(&self, cmd: &mut Command, shim: &Path) -> anyhow::Result<()> {
+        prepend_shims(cmd, shim)
+    }
+
+    fn pool(&self) -> Pool {
+        Pool::Daemon
+    }
+
+    fn hash_scope(&self, _hash: &mut DefaultHasher) {}
+
+    // Opt in only for a recognized per-command job with equivalent permissions.
+    fn job_session(&self, _established: bool) -> Option<OsString> {
+        None
+    }
+
+    fn check_launcher_job(&self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "不支持启动器进程池",
+        ))
+    }
+}
+
+pub fn find(name: &OsStr) -> Option<&'static dyn Agent> {
+    AGENTS
+        .iter()
+        .copied()
+        .find(|agent| name.eq_ignore_ascii_case(agent.command()))
+}
+
+pub fn prepend_shims(cmd: &mut Command, shim: &Path) -> anyhow::Result<()> {
+    let path = env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(shim.parent().unwrap().to_path_buf()).chain(env::split_paths(&path));
+    cmd.env("PATH", env::join_paths(dirs)?);
     Ok(())
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, Debug)]
+// This value only routes the request. Both pipe endpoints also verify the
+// process relationship, file identity, logon session and token independently.
+pub fn launcher_pid() -> anyhow::Result<Option<u32>> {
+    let Some(value) = env::var_os(LAUNCHER) else {
+        return Ok(None);
+    };
+    let (command, pid) = value
+        .to_str()
+        .and_then(|s| s.split_once(':'))
+        .context("代理启动器参数无效")?;
+    let agent = find(OsStr::new(command))
+        .filter(|a| a.pool() == Pool::Launcher)
+        .context("未知的代理启动器")?;
+    agent.check_launcher_job()?;
+    Ok(Some(pid.parse()?))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum Context {
     Terminal,
     Restricted,
     Codex,
     CodexSandbox,
+    Antigravity,
 }
 
 impl Context {
     pub fn current() -> io::Result<Self> {
-        let codex = env::var_os("CODEX_THREAD_ID").is_some_and(|id| !id.is_empty());
-        Ok(match (codex, security::is_restricted()?) {
-            (true, true) => Self::CodexSandbox,
-            (true, false) => Self::Codex,
-            (false, true) => Self::Restricted,
-            (false, false) => Self::Terminal,
+        let restricted = security::is_restricted()?;
+        if let Some(agent) = AGENTS.iter().find(|agent| {
+            agent.pool() == Pool::Daemon
+                && env::var_os(agent.conversation_var()).is_some_and(|id| !id.is_empty())
+        }) {
+            return Ok(if restricted {
+                agent.restricted_context()
+            } else {
+                agent.context()
+            });
+        }
+        Ok(if restricted {
+            Self::Restricted
+        } else {
+            Self::Terminal
         })
+    }
+
+    pub fn hosted(self) -> bool {
+        AGENTS
+            .iter()
+            .any(|agent| agent.pool() == Pool::Launcher && agent.context() == self)
     }
 
     pub fn label(self) -> &'static str {
@@ -56,35 +128,15 @@ impl Context {
             Self::Restricted => "Restricted",
             Self::Codex => "Codex",
             Self::CodexSandbox => "Codex Sandbox",
+            Self::Antigravity => "Antigravity",
         }
     }
 }
 
-pub fn hash_scope(hash: &mut impl Hasher) {
-    codex_thread(false).hash(hash);
-    for key in ["CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED"] {
-        env::var_os(key).hash(hash);
+pub fn hash_scope(hash: &mut DefaultHasher) {
+    for agent in AGENTS {
+        agent.hash_scope(hash);
     }
-}
-
-// Codex creates one lifetime job per exec_command. Only group these jobs
-// when both sides have the expected restrictions, after token verification.
-fn codex_thread(established: bool) -> Option<OsString> {
-    let id = env::var_os("CODEX_THREAD_ID").filter(|id| !id.is_empty())?;
-    if !security::is_restricted().ok()? {
-        return None;
-    }
-    // Codex clears KILL_ON_JOB_CLOSE after a successful command.
-    let flags = security::job_flags().ok()?;
-    if flags != (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK)
-        && !(established && flags == JOB_OBJECT_LIMIT_BREAKAWAY_OK)
-    {
-        return None;
-    }
-    if security::additional_job_limits().ok()? {
-        return None;
-    }
-    Some(id)
 }
 
 pub fn check_job(
@@ -95,21 +147,27 @@ pub fn check_job(
     let established = server_parent
         .as_ref()
         .is_some_and(|parent| parent.is_some());
-    if codex_thread(established).is_none() {
+    let Some(agent) = AGENTS
+        .iter()
+        .find(|agent| agent.job_session(established).is_some())
+    else {
         return security::check_job(pid).map_err(|err| {
             io::Error::new(
                 err.kind(),
                 format!("{err}, {}", job_info().unwrap_or_default()),
             )
         });
-    }
+    };
     if let Some(launcher) = server_parent {
         let parent = security::parent_pid(peer)?;
         if let Some(expected) = *launcher {
             if parent != expected && security::check_job(pid).is_err() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!("Codex 父进程不匹配 ({expected}, {parent})"),
+                    format!(
+                        "{} 父进程不匹配 ({expected}, {parent})",
+                        agent.context().label()
+                    ),
                 ));
             }
         } else {
@@ -125,9 +183,12 @@ pub fn job_info() -> io::Result<String> {
     if !security::in_job()? {
         return Ok("无".into());
     }
+    let session = AGENTS
+        .iter()
+        .find(|agent| agent.job_session(false).is_some())
+        .map_or("无", |agent| agent.context().label());
     Ok(format!(
-        "LimitFlags={:#x}, Codex 会话隔离={}",
-        security::job_flags()?,
-        codex_thread(false).is_some()
+        "LimitFlags={:#x}, 会话隔离={session}",
+        security::job_flags()?
     ))
 }

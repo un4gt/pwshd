@@ -147,6 +147,12 @@ pub fn key(real: &Path) -> Result<u64> {
     Ok(hash.finish())
 }
 
+pub fn launcher_key(launcher_pid: u32) -> Result<u64> {
+    let mut hash = DefaultHasher::new();
+    ("launcher", installation()?, launcher_pid).hash(&mut hash);
+    Ok(hash.finish())
+}
+
 pub fn name(key: u64) -> String {
     format!(r"\\.\pipe\pwshd-v2-{key:016x}")
 }
@@ -159,7 +165,7 @@ pub fn server_pid(pipe: &File) -> io::Result<u32> {
     Ok(pid)
 }
 
-pub fn connect(name: &str) -> io::Result<File> {
+pub fn connect(name: &str, launcher_pid: Option<u32>) -> io::Result<File> {
     let mut pipe = OpenOptions::new()
         .read(true)
         .write(true)
@@ -173,7 +179,8 @@ pub fn connect(name: &str) -> io::Result<File> {
             }
         })?;
     let pid = server_pid(&pipe)?;
-    security::verify_peer(pid, None)
+    let role = launcher_pid.map_or(security::Peer::Server, security::Peer::Launcher);
+    security::verify_peer(pid, role)
         .map_err(|err| io::Error::new(err.kind(), format!("验证服务进程 {pid} 失败: {err}")))?;
     // No environment or command bytes are sent until both sides have agreed.
     let mut ready = [0];
@@ -251,13 +258,13 @@ pub fn wait_for_client(pipe: &File) -> io::Result<()> {
     Ok(())
 }
 
-pub fn accept(mut pipe: &File, launcher: &mut Option<usize>) -> io::Result<()> {
+pub fn accept(mut pipe: &File, role: security::Peer<'_>) -> io::Result<()> {
     wait_for_client(pipe)?;
     let mut pid = 0;
     if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let result = security::verify_peer(pid, Some(launcher));
+    let result = security::verify_peer(pid, role);
     if let Err(err) = &result {
         let message = err.to_string();
         let len = message.len().min(255);

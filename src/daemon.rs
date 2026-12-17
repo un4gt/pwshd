@@ -1,17 +1,18 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process;
+use std::process::{self, Command};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 
-use crate::agents::Context;
+use crate::agents::{self, Agent, Context};
 use crate::ipc::{self, FallbackReason, Invocation, Request};
 use crate::registry::{self, Snapshot};
 use crate::report;
+use crate::security::Peer;
 use crate::worker::Worker;
 
 pub const WORKERS: usize = 4;
@@ -26,6 +27,7 @@ struct Slot {
     // The worker itself moves to the request thread during execution.
     pid: Option<u32>,
     idle_since: Option<Instant>,
+    conversation: Option<String>,
     session: Option<String>,
     profile: bool,
     busy: bool,
@@ -65,9 +67,15 @@ impl State {
         self.slots.iter().filter(|slot| slot.busy).count()
     }
 
-    fn find_slot(&self, session: &Option<String>) -> Result<Option<usize>> {
+    fn find_slot(
+        &self,
+        session: Option<&str>,
+        conversation: Option<&str>,
+    ) -> Result<Option<usize>> {
         if session.is_some() {
-            if let Some(index) = self.slots.iter().position(|slot| &slot.session == session) {
+            if let Some(index) = self.slots.iter().position(|slot| {
+                slot.session.as_deref() == session && slot.conversation.as_deref() == conversation
+            }) {
                 return Ok((!self.slots[index].busy).then_some(index));
             }
             // Always leave one slot available for ordinary stateless commands.
@@ -83,13 +91,17 @@ impl State {
             .iter()
             .enumerate()
             .filter(|(_, slot)| !slot.busy && slot.session.is_none())
-            .min_by_key(|(_, slot)| slot.worker.is_none())
+            .min_by_key(|(_, slot)| match &slot.worker {
+                Some(_) if slot.conversation.as_deref() == conversation => 0,
+                None => 1,
+                Some(_) => 2,
+            })
             .map(|(index, _)| index))
     }
 
     fn prewarm(&mut self, real: &Path) -> Result<()> {
         ensure!(!self.stopping, "服务正在停止");
-        if let Some(index) = self.find_slot(&None)? {
+        if let Some(index) = self.find_slot(None, None)? {
             let slot = &mut self.slots[index];
             if !slot.worker.as_mut().is_some_and(Worker::alive) {
                 let worker = Worker::spawn(real)?;
@@ -141,10 +153,16 @@ impl State {
     }
 }
 
+struct Host {
+    agent_pid: u32,
+    conversation_var: &'static str,
+}
+
 struct Server {
     key: u64,
     context: Context,
     real: PathBuf,
+    host: Option<Host>,
     state: Mutex<State>,
     ready: Condvar,
 }
@@ -185,10 +203,22 @@ impl Server {
     }
 
     fn execute(&self, request: Invocation, client: &mut File) -> Result<Option<i32>> {
+        let conversation = if let Some(host) = &self.host {
+            let id = request
+                .environment
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(host.conversation_var))
+                .map(|(_, value)| value.as_str())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("缺少代理会话标识"))?;
+            Some(id)
+        } else {
+            None
+        };
         let mut state = self.state.lock().unwrap();
         let index = loop {
             ensure!(!state.stopping, "服务正在停止");
-            if let Some(index) = state.find_slot(&request.session)? {
+            if let Some(index) = state.find_slot(request.session.as_deref(), conversation)? {
                 break index;
             }
             if state.waiting == QUEUE {
@@ -208,6 +238,13 @@ impl Server {
             ipc::available(client)?;
         };
         let slot = &mut state.slots[index];
+        if slot.conversation.as_deref() != conversation {
+            // Process-wide .NET state can survive a runspace reset.
+            *slot = Slot {
+                conversation: conversation.map(str::to_owned),
+                ..Slot::default()
+            };
+        }
         if slot.session.is_some() {
             ensure!(
                 slot.profile == request.profile,
@@ -273,6 +310,7 @@ impl Server {
                 ipc::output(client, ipc::STDOUT, report.as_bytes())?;
             }
             Request::Stop => {
+                ensure!(self.host.is_none(), "请退出对应的 CLI 以停止此实例");
                 let mut state = self.state.lock().unwrap();
                 ensure!(
                     state.active() == 0 && state.waiting == 0,
@@ -298,6 +336,13 @@ impl Server {
             if state.stopping
                 || (state.active() == 0 && state.waiting == 0 && state.last_used.elapsed() >= IDLE)
             {
+                if self.host.is_some() {
+                    // The launcher must stay alive until its CLI exits.
+                    if state.slots.iter().any(|s| s.worker.is_some()) {
+                        state.slots = std::array::from_fn(|_| Slot::default());
+                    }
+                    continue;
+                }
                 // Closing the daemon's job handles also terminates its children.
                 process::exit(0);
             }
@@ -308,24 +353,63 @@ impl Server {
 
 pub fn serve(real: PathBuf) -> Result<()> {
     let key = ipc::key(&real)?;
-    let name = ipc::name(key);
-    let mut listener = ipc::listen(&name, true)?;
+    let listener = ipc::listen(&ipc::name(key), true)?;
     let mut state = State::new();
     state.prewarm(&real)?;
-    let server = Arc::new(Server {
+    let server = Server {
         key,
         context: Context::current()?,
         real,
+        host: None,
         state: Mutex::new(state),
         ready: Condvar::new(),
+    };
+    listen(server, listener)
+}
+
+// Keep the pool in the launcher, whose lifetime spans the CLI's short-lived
+// command jobs. Do not prewarm for --version, --help or sandbox-only sessions.
+pub fn run_hosted(mut cmd: Command, real: &Path, agent: &dyn Agent) -> Result<i32> {
+    let pid = process::id();
+    let key = ipc::launcher_key(pid)?;
+    let listener = ipc::listen(&ipc::name(key), true)?;
+    cmd.env(agents::LAUNCHER, format!("{}:{pid}", agent.command()));
+    let mut child = cmd.spawn()?;
+    let server = Server {
+        key,
+        context: agent.context(),
+        real: real.to_owned(),
+        host: Some(Host {
+            agent_pid: child.id(),
+            conversation_var: agent.conversation_var(),
+        }),
+        state: Mutex::new(State::new()),
+        ready: Condvar::new(),
+    };
+    thread::spawn(move || {
+        if let Err(err) = listen(server, listener) {
+            eprintln!("pwshd: 启动器停止接受请求: {err:#}");
+        }
     });
+    Ok(child.wait()?.code().unwrap_or(1))
+}
+
+fn listen(server: Server, mut listener: File) -> Result<()> {
+    let name = ipc::name(server.key);
+    let server = Arc::new(server);
     let publisher = Arc::clone(&server);
     registry::publish(move || publisher.snapshot())?;
     let watcher = Arc::clone(&server);
     thread::spawn(move || watcher.maintain());
     let mut launcher = None;
     loop {
-        let accepted = ipc::accept(&listener, &mut launcher);
+        let role = match &server.host {
+            Some(host) => Peer::HostedShim {
+                agent_pid: host.agent_pid,
+            },
+            None => Peer::Client(&mut launcher),
+        };
+        let accepted = ipc::accept(&listener, role);
         let next = ipc::listen(&name, false)?;
         let mut client = std::mem::replace(&mut listener, next);
         if accepted.is_err() {
@@ -345,6 +429,24 @@ pub fn serve(real: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_and_named_session_affinity_are_per_conversation() {
+        let real = crate::launcher::real_shell(&std::env::current_exe().unwrap()).unwrap();
+        let mut state = State::new();
+        state.slots[0].worker = Some(Worker::spawn(&real).unwrap());
+        state.slots[0].conversation = Some("first".into());
+        assert_eq!(state.find_slot(None, Some("first")).unwrap(), Some(0));
+        assert_eq!(state.find_slot(None, Some("other")).unwrap(), Some(1));
+
+        state.slots[0].session = Some("demo".into());
+        state.slots[0].busy = true;
+        assert_eq!(state.find_slot(Some("demo"), Some("first")).unwrap(), None);
+        assert_eq!(
+            state.find_slot(Some("demo"), Some("other")).unwrap(),
+            Some(1)
+        );
+    }
 
     #[test]
     fn idle_workers_shrink_in_stages_without_losing_sessions() {

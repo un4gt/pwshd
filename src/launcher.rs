@@ -15,7 +15,8 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
-use crate::agents::{self, CODEX_PATH};
+use crate::agents::{self, CODEX_PATH, Pool};
+use crate::daemon;
 const REAL: &str = "PWSHD_REAL_PWSH";
 
 pub fn start_server(real: &Path) -> io::Result<()> {
@@ -87,6 +88,24 @@ fn user_setting(key: &str, value: &str) -> Option<OsString> {
 fn is_proxy(exe: &Path, path: &Path) -> io::Result<bool> {
     let marker = path.with_file_name(".pwshd-owner");
     Ok(is_same_file(exe, path)? || (marker.is_file() && is_same_file(path, marker)?))
+}
+
+// The launcher has already resolved the real executable before prepending
+// the shims. AppContainer may only execute the shim and cannot inspect it.
+// Forward once, without connecting to any pool or changing the caller's token.
+pub fn forward_native(exe: &Path, args: &[OsString]) -> Result<i32> {
+    let real = env::var_os(REAL)
+        .map(PathBuf::from)
+        .context("缺少原生 PowerShell 路径")?;
+    ensure!(
+        real.is_absolute() && real != exe,
+        "无效的原生 PowerShell 路径"
+    );
+    let status = Command::new(real)
+        .env_remove(agents::LAUNCHER)
+        .args(args)
+        .status()?;
+    Ok(status.code().unwrap_or(1))
 }
 
 pub fn real_shell(exe: &Path) -> Result<PathBuf> {
@@ -169,8 +188,17 @@ pub fn launch(exe: &Path, real: &Path, args: &[OsString]) -> Result<i32> {
     let program = which::which(program).context("找不到目标程序")?;
     let shim = prepare_shims(exe)?;
     let mut cmd = Command::new(&program);
-    cmd.args(&args[1..]).env(REAL, real);
-    agents::configure(&mut cmd, &shim)?;
+    cmd.args(&args[1..])
+        .env(REAL, real)
+        .env_remove(agents::LAUNCHER);
+    if let Some(agent) = program.file_stem().and_then(agents::find) {
+        agent.configure(&mut cmd, &shim)?;
+        if agent.pool() == Pool::Launcher {
+            return daemon::run_hosted(cmd, real, agent);
+        }
+    } else {
+        agents::prepend_shims(&mut cmd, &shim)?;
+    }
     Ok(cmd.status()?.code().unwrap_or(1))
 }
 
@@ -205,11 +233,16 @@ pub fn doctor(exe: &Path, real: &Path) {
         shim.display(),
         is_same_file(exe, &shim).unwrap_or(false)
     );
-    println!(
-        "Codex       {}",
-        which::which("codex")
-            .map_or_else(|_| "未找到".to_owned(), |path| path.display().to_string())
-    );
+    for agent in agents::AGENTS {
+        let program = which::which(agent.command())
+            .map_or_else(|_| "未找到".to_owned(), |path| path.display().to_string());
+        println!(
+            "{:<13}{}  (pwshd run {})",
+            agent.context().label(),
+            program,
+            agent.command()
+        );
+    }
     let current = env::var_os(CODEX_PATH).unwrap_or_default();
     let user = user_setting("Environment", CODEX_PATH).unwrap_or_default();
     println!("{CODEX_PATH} (当前进程)  {}", current.to_string_lossy());
@@ -221,6 +254,6 @@ pub fn doctor(exe: &Path, real: &Path) {
     } else if is_same_file(&user, exe).unwrap_or(false) {
         println!("用户级配置已生效，当前进程尚未使用，请重新打开终端。");
     } else {
-        println!("当前终端未配置本安装的代理，可使用 pwshd run codex 临时接入。");
+        println!("当前终端的 Codex 未配置本安装的代理，可使用 pwshd run codex 临时接入。");
     }
 }
